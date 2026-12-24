@@ -1,0 +1,321 @@
+name: rutaexpress
+
+x-postgres: &postgres
+  image: postgres:16-alpine
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+    interval: 5s
+    timeout: 5s
+    retries: 20
+
+x-identidad: &identidad
+  COGNITO_ISSUER_URI: ${COGNITO_ISSUER_URI}
+  COGNITO_CLIENT_ID: ${COGNITO_CLIENT_ID}
+  AZURE_ENABLED: ${AZURE_ENABLED:-false}
+  AZURE_TENANT_ID: ${AZURE_TENANT_ID:-}
+  AZURE_API_CLIENT_ID: ${AZURE_API_CLIENT_ID:-}
+  AZURE_SPA_CLIENT_ID: ${AZURE_SPA_CLIENT_ID:-}
+  AZURE_OPERATOR_SCOPE: ${AZURE_OPERATOR_SCOPE:-operator.access}
+
+x-rabbit: &rabbit-env
+  RABBITMQ_NODENAME: rabbit@rabbitmq-1
+  RABBITMQ_ERLANG_COOKIE: ${RABBITMQ_ERLANG_COOKIE:?Ejecuta scripts/iniciar.ps1}
+  RABBITMQ_DEFAULT_USER: rutaexpress
+  RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Ejecuta scripts/iniciar.ps1}
+
+x-rabbit-health: &rabbit-health
+  test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+  interval: 5s
+  timeout: 10s
+  retries: 30
+  start_period: 20s
+
+x-broker: &broker
+  image: confluentinc/cp-kafka:7.9.10
+  mem_limit: 768m
+  depends_on:
+    zookeeper: { condition: service_healthy }
+  healthcheck:
+    test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:29092"]
+    interval: 10s
+    timeout: 8s
+    retries: 15
+    start_period: 25s
+
+x-kafka-env: &kafka-env
+  KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+  KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 2
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 2
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+  KAFKA_DELETE_TOPIC_ENABLE: "true"
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  KAFKA_HEAP_OPTS: "-Xms256m -Xmx384m"
+
+services:
+  # ---------- Bases de datos: una por servicio ----------
+  catalog-db:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: catalog_db
+      POSTGRES_USER: rutaexpress
+      POSTGRES_PASSWORD: ${CATALOG_DB_PASSWORD:?Ejecuta scripts/iniciar.ps1}
+    volumes: ["catalog-data:/var/lib/postgresql/data"]
+
+  shipments-db:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: shipments_db
+      POSTGRES_USER: rutaexpress
+      POSTGRES_PASSWORD: ${SHIPMENTS_DB_PASSWORD:?Ejecuta scripts/iniciar.ps1}
+    volumes:
+      - shipments-data:/var/lib/postgresql/data
+      - ./infra/postgres/envios:/docker-entrypoint-initdb.d:ro
+
+  messaging-db:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: messaging_db
+      POSTGRES_USER: rutaexpress
+      POSTGRES_PASSWORD: ${MESSAGING_DB_PASSWORD:?Ejecuta scripts/iniciar.ps1}
+    volumes: ["messaging-data:/var/lib/postgresql/data"]
+
+  report-db:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: report_db
+      POSTGRES_USER: rutaexpress_report
+      POSTGRES_PASSWORD: ${REPORT_DB_PASSWORD:?Ejecuta scripts/iniciar.ps1}
+    volumes: ["report-data:/var/lib/postgresql/data"]
+
+  # ---------- Mensajeria y eventos ----------
+  rabbitmq-1:
+    image: rabbitmq:4.2-management
+    hostname: rabbitmq-1
+    environment:
+      <<: *rabbit-env
+    ports: ["127.0.0.1:15672:15672"]
+    volumes:
+      - rabbit-1-data:/var/lib/rabbitmq
+      - ./infra/rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+    healthcheck: *rabbit-health
+
+  rabbitmq-2:
+    image: rabbitmq:4.2-management
+    hostname: rabbitmq-2
+    environment:
+      <<: *rabbit-env
+      RABBITMQ_NODENAME: rabbit@rabbitmq-2
+    volumes:
+      - rabbit-2-data:/var/lib/rabbitmq
+      - ./infra/rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+    depends_on:
+      rabbitmq-1: { condition: service_healthy }
+    healthcheck: *rabbit-health
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.9.10
+    mem_limit: 384m
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      KAFKA_HEAP_OPTS: "-Xms128m -Xmx256m"
+    volumes:
+      - zookeeper-data:/var/lib/zookeeper/data
+      - zookeeper-log:/var/lib/zookeeper/log
+    healthcheck:
+      test: ["CMD", "cub", "zk-ready", "localhost:2181", "8"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 15s
+
+  kafka-1:
+    <<: *broker
+    hostname: kafka-1
+    environment:
+      <<: *kafka-env
+      KAFKA_BROKER_ID: 1
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-1:29092
+    volumes: ["kafka-1-data:/var/lib/kafka/data"]
+
+  kafka-2:
+    <<: *broker
+    hostname: kafka-2
+    environment:
+      <<: *kafka-env
+      KAFKA_BROKER_ID: 2
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-2:29092
+    volumes: ["kafka-2-data:/var/lib/kafka/data"]
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    mem_limit: 448m
+    environment:
+      KAFKA_CLUSTERS_0_NAME: rutaexpress
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-1:29092,kafka-2:29092
+      JAVA_OPTS: "-Xms128m -Xmx288m"
+    ports: ["127.0.0.1:18089:8080"]
+    depends_on:
+      kafka-1: { condition: service_healthy }
+      kafka-2: { condition: service_healthy }
+
+  # ---------- Microservicios ----------
+  catalog:
+    build: ./backend/ms-catalogo
+    mem_limit: 512m
+    environment:
+      PORT: 8081
+      SPRING_DATASOURCE_URL: jdbc:postgresql://catalog-db:5432/catalog_db
+      SPRING_DATASOURCE_USERNAME: rutaexpress
+      SPRING_DATASOURCE_PASSWORD: ${CATALOG_DB_PASSWORD}
+      JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=65
+    ports: ["127.0.0.1:8081:8081"]
+    depends_on:
+      catalog-db: { condition: service_healthy }
+
+  shipments:
+    build: ./backend/ms-envios
+    mem_limit: 512m
+    environment:
+      <<: *identidad
+      SPRING_DATASOURCE_URL: jdbc:postgresql://shipments-db:5432/shipments_db
+      SPRING_DATASOURCE_USERNAME: rutaexpress
+      SPRING_DATASOURCE_PASSWORD: ${SHIPMENTS_DB_PASSWORD}
+      CATALOGO_URL: http://catalog:8081
+      MESSAGING_ENABLED: "true"
+      SPRING_RABBITMQ_ADDRESSES: rabbitmq-1:5672,rabbitmq-2:5672
+      SPRING_RABBITMQ_USERNAME: rutaexpress
+      SPRING_RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD}
+      REPORT_KAFKA_ENABLED: "true"
+      REPORT_KAFKA_BACKFILL: "false"
+      REPORT_KAFKA_TOPIC: rutaexpress.shipments.report.v1
+      KAFKA_BOOTSTRAP_SERVERS: kafka-1:29092,kafka-2:29092
+      TZ: UTC
+      JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=65
+    ports: ["127.0.0.1:5000:5000"]
+    depends_on:
+      shipments-db: { condition: service_healthy }
+      catalog: { condition: service_started }
+      rabbitmq-1: { condition: service_healthy }
+      rabbitmq-2: { condition: service_healthy }
+      kafka-1: { condition: service_healthy }
+      kafka-2: { condition: service_healthy }
+
+  messaging:
+    build: ./backend/ms-mensajeria
+    mem_limit: 512m
+    environment:
+      <<: *identidad
+      SPRING_DATASOURCE_URL: jdbc:postgresql://messaging-db:5432/messaging_db
+      SPRING_DATASOURCE_USERNAME: rutaexpress
+      SPRING_DATASOURCE_PASSWORD: ${MESSAGING_DB_PASSWORD}
+      SPRING_RABBITMQ_ADDRESSES: rabbitmq-1:5672,rabbitmq-2:5672
+      SPRING_RABBITMQ_USERNAME: rutaexpress
+      SPRING_RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD}
+      JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=65
+    ports: ["127.0.0.1:8084:8084"]
+    depends_on:
+      messaging-db: { condition: service_healthy }
+      rabbitmq-1: { condition: service_healthy }
+      rabbitmq-2: { condition: service_healthy }
+
+  report:
+    build: ./backend/ms-reportes
+    mem_limit: 512m
+    environment:
+      SPRING_PROFILES_ACTIVE: kafka
+      SHIPMENTS_URL: http://shipments:5000
+      KAFKA_BOOTSTRAP_SERVERS: kafka-1:29092,kafka-2:29092
+      REPORT_KAFKA_TOPIC: rutaexpress.shipments.report.v1
+      REPORT_KAFKA_REPLICAS: "2"
+      REPORT_DB_URL: jdbc:postgresql://report-db:5432/report_db
+      REPORT_DB_USER: rutaexpress_report
+      REPORT_DB_PASSWORD: ${REPORT_DB_PASSWORD}
+      JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=65
+    ports: ["127.0.0.1:8082:8082"]
+    depends_on:
+      report-db: { condition: service_healthy }
+      shipments: { condition: service_started }
+      kafka-1: { condition: service_healthy }
+      kafka-2: { condition: service_healthy }
+
+  kafka-admin:
+    build: ./backend/ms-kafka-admin
+    mem_limit: 384m
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka-1:29092,kafka-2:29092
+      KAFKA_ADMIN_REPLICAS: "2"
+      JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=65
+    ports: ["127.0.0.1:8085:8085"]
+    depends_on:
+      kafka-1: { condition: service_healthy }
+      kafka-2: { condition: service_healthy }
+
+  bff:
+    build: ./backend/bff
+    mem_limit: 512m
+    environment:
+      <<: *identidad
+      CATALOGO_URL: http://catalog:8081
+      SHIPMENTS_URL: http://shipments:5000
+      MESSAGING_URL: http://messaging:8084
+      REPORT_URL: http://report:8082
+      KAFKA_ADMIN_URL: http://kafka-admin:8085
+      CORS_ALLOWED_ORIGIN: http://localhost:4200
+      JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=65
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on:
+      shipments: { condition: service_started }
+      messaging: { condition: service_started }
+      kafka-admin: { condition: service_started }
+
+  frontend:
+    build: ./frontend
+    environment:
+      BFF_UPSTREAM: http://bff:8080
+    volumes:
+      - ./infra/grafana/reportes-config.local.json:/usr/share/nginx/html/reportes-config.json:ro
+    ports: ["127.0.0.1:4200:80"]
+    depends_on:
+      bff: { condition: service_started }
+
+  # ---------- Observabilidad ----------
+  prometheus:
+    image: prom/prometheus:v3.5.2
+    mem_limit: 256m
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports: ["127.0.0.1:19090:9090"]
+    depends_on:
+      report: { condition: service_started }
+
+  grafana:
+    image: grafana/grafana:12.4.2
+    mem_limit: 384m
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Ejecuta scripts/iniciar.ps1}
+      GF_SECURITY_ALLOW_EMBEDDING: "true"
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on:
+      prometheus: { condition: service_started }
+
+volumes:
+  catalog-data:
+  shipments-data:
+  messaging-data:
+  report-data:
+  rabbit-1-data:
+  rabbit-2-data:
+  zookeeper-data:
+  zookeeper-log:
+  kafka-1-data:
+  kafka-2-data:
+  prometheus-data:
+  grafana-data:

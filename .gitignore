@@ -1,0 +1,23 @@
+# Claves y configuracion local
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Java
+target/
+*.class
+
+# Angular
+node_modules/
+dist/
+.angular/
+coverage/
+
+# Editores y sistema
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+desktop.ini
